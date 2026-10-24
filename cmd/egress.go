@@ -96,6 +96,14 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 	}
 	if state.CredentialRuntimeVersion == 1 {
 		if err = c.SyncEgressCredentials(ctx); err != nil {
+			// A delivery failure must finish this candidate, not leave the panel
+			// waiting for a probe that never started. Do not report raw errors.
+			if state.Prepared != nil {
+				c.CloseEgressPreflight()
+				if receiptErr := c.EgressReceipt(ctx, "prepared", *state.Prepared, egressDeliveryFailureCode(err)); receiptErr != nil {
+					return errors.Join(err, receiptErr)
+				}
+			}
 			return err
 		}
 	}
@@ -128,6 +136,21 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 		})
 	}
 	return c.PreparedReceipt(ctx, nil, nil)
+}
+
+func egressDeliveryFailureCode(err error) string {
+	switch err.Error() {
+	case "egress recipient mismatch":
+		return "credential_recipient_mismatch"
+	case "egress credential authentication failed":
+		return "credential_authentication_failed"
+	case "egress import scope rejected", "expired egress credential scope":
+		return "credential_scope_invalid"
+	case "imported credential identity conflict", "principal import identity conflict":
+		return "credential_identity_conflict"
+	default:
+		return "credential_import_failed"
+	}
 }
 
 func observeInstalledEgress(c *controlplane.Client, m *manager.Manager, config *manager.Config) {
