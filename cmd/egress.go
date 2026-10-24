@@ -96,6 +96,10 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 	}
 	if state.CredentialRuntimeVersion == 1 {
 		if err = c.SyncEgressCredentials(ctx); err != nil {
+			var unavailable *controlplane.CredentialDeliveryUnavailable
+			if errors.As(err, &unavailable) {
+				return err
+			}
 			// A delivery failure must finish this candidate, not leave the panel
 			// waiting for a probe that never started. Do not report raw errors.
 			if state.Prepared != nil {

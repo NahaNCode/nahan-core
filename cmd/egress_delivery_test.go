@@ -19,6 +19,15 @@ import (
 )
 
 func TestCredentialDeliveryFailureReportsExactPreparedCandidateWithoutApplying(t *testing.T) {
+	testCredentialDeliveryFailure(t, false)
+}
+
+func TestCredentialDeliveryTransportFailureRemainsRetryableWithoutRejectingCandidate(t *testing.T) {
+	testCredentialDeliveryFailure(t, true)
+}
+
+func testCredentialDeliveryFailure(t *testing.T, unavailable bool) {
+	t.Helper()
 	const source = "11111111-1111-4111-8111-111111111111"
 	const target = "22222222-2222-4222-8222-222222222222"
 	const route = "33333333-3333-4333-8333-333333333333"
@@ -34,6 +43,10 @@ func TestCredentialDeliveryFailureReportsExactPreparedCandidateWithoutApplying(t
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/egress/identity"):
+			if unavailable {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			w.Write([]byte(`{}`))
 		case strings.HasSuffix(r.URL.Path, "/egress/credentials"):
 			json.NewEncoder(w).Encode([]egress.CredentialImport{{Kind: "ss", ID: transfer, Scope: egress.CredentialScope{SourceCoreID: source, TargetCoreID: target, RouteID: route, Revision: 1, ExpiresAt: time.Now().Add(time.Minute).Unix()}}})
@@ -57,6 +70,15 @@ func TestCredentialDeliveryFailureReportsExactPreparedCandidateWithoutApplying(t
 	config := &manager.Config{}
 	if err := syncEgress(client, manager.New(config), config); err == nil {
 		t.Fatal("Invalid sealed credential was accepted")
+	}
+	if unavailable {
+		if len(receipts) != 0 {
+			t.Fatalf("A transport outage rejected the candidate: %v", receipts)
+		}
+		if config.RestoredEgress != nil {
+			t.Fatal("Transport failure changed active routing")
+		}
+		return
 	}
 	if len(receipts) != 1 {
 		t.Fatalf("Credential failure was not reported: %v", receipts)

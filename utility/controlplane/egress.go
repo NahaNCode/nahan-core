@@ -22,6 +22,16 @@ func (c *Client) ImportedCredentialDirectory() string {
 func (c *Client) ExternalOutboundDirectory() string {
 	return filepath.Join(filepath.Dir(c.Config.KeyFile), "external-outbounds")
 }
+
+// Transport errors remain retryable by the polling loop. They are not evidence
+// that a credential was rejected by the local cryptographic or storage checks.
+type CredentialDeliveryUnavailable struct{ Err error }
+
+func (e *CredentialDeliveryUnavailable) Error() string {
+	return "credential delivery unavailable: " + e.Err.Error()
+}
+func (e *CredentialDeliveryUnavailable) Unwrap() error { return e.Err }
+
 func (c *Client) SyncEgressCredentials(ctx context.Context) error {
 	key, public, err := egress.RecipientIdentity(filepath.Join(filepath.Dir(c.Config.KeyFile), "egress-recipient.key"))
 	if err != nil {
@@ -35,11 +45,11 @@ func (c *Client) SyncEgressCredentials(ctx context.Context) error {
 		}
 	}
 	if err = c.request(ctx, "POST", "egress/identity", map[string]any{"publicKey": public, "principalRuntimeVersion": principalRuntime, "externalRuntimeVersion": 1}, nil); err != nil {
-		return err
+		return &CredentialDeliveryUnavailable{Err: err}
 	}
 	var imports []egress.CredentialImport
 	if err = c.request(ctx, "GET", "egress/credentials", nil, &imports); err != nil {
-		return err
+		return &CredentialDeliveryUnavailable{Err: err}
 	}
 	if len(imports) > 20 {
 		return errors.New("oversized credential delivery")
