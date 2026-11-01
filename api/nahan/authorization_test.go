@@ -37,10 +37,28 @@ func TestAuthorizationAcknowledgesOnlyAppliedSnapshots(t *testing.T) {
 	if heartbeat["servicesSynced"] != false || heartbeat["authorizationRevision"] != float64(0) {
 		t.Fatal("fetched snapshot incorrectly acknowledged")
 	}
+	if heartbeat["authorizationValidUntil"] != float64(0) {
+		t.Fatal("fetched lease incorrectly acknowledged before application")
+	}
 	client.MarkSubscriptionsApplied()
 	client.ReportHeartbeat()
 	if heartbeat["servicesSynced"] != true || heartbeat["authorizationRevision"] != float64(7) {
 		t.Fatal("applied revision not acknowledged")
+	}
+	appliedDeadline := heartbeat["authorizationValidUntil"]
+	if appliedDeadline != float64(client.AuthorizationLease().Unix()) {
+		t.Fatal("heartbeat did not report the applied authorization deadline")
+	}
+	client.authorizationDeadline.Store(time.Now().Add(60 * time.Second).UnixNano())
+	client.subscriptionsFetched.Store(false)
+	client.ReportHeartbeat()
+	if heartbeat["servicesSynced"] != false || heartbeat["authorizationValidUntil"] != appliedDeadline {
+		t.Fatal("pending refresh changed the applied lease evidence")
+	}
+	client.appliedAuthorizationDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+	client.ReportHeartbeat()
+	if heartbeat["authorizationValidUntil"].(float64) >= float64(time.Now().Unix()) {
+		t.Fatal("expired applied lease was hidden")
 	}
 	revision = 6
 	if _, err = client.GetSubscriptionList(); err == nil {

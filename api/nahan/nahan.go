@@ -25,32 +25,33 @@ import (
 )
 
 type APIClient struct {
-	ips                   ipLeases
-	devices               deviceLeases
-	deviceCredentials     map[int]deviceCredential
-	deviceEmailSequence   uint64
-	coreID                string
-	secretsDir            string
-	protocol              string
-	configFetched         atomic.Bool
-	subscriptionsFetched  atomic.Bool
-	fetchedAuthorization  atomic.Int64
-	appliedAuthorization  atomic.Int64
-	authorizationDeadline atomic.Int64
-	reportFailed          atomic.Bool
-	queueFailed           atomic.Bool
-	outbox                *outbox.Queue
-	outboxErr             error
-	traffic               trafficWorker
-	client                *resty.Client
-	APIHost               string
-	NodeID                int
-	Key                   string
-	resp                  atomic.Value
-	eTags                 map[string]string
-	LastReportOnline      map[int]int
-	access                sync.Mutex
-	LocalRuleList         []api.DetectRule
+	ips                          ipLeases
+	devices                      deviceLeases
+	deviceCredentials            map[int]deviceCredential
+	deviceEmailSequence          uint64
+	coreID                       string
+	secretsDir                   string
+	protocol                     string
+	configFetched                atomic.Bool
+	subscriptionsFetched         atomic.Bool
+	fetchedAuthorization         atomic.Int64
+	appliedAuthorization         atomic.Int64
+	appliedAuthorizationDeadline atomic.Int64
+	authorizationDeadline        atomic.Int64
+	reportFailed                 atomic.Bool
+	queueFailed                  atomic.Bool
+	outbox                       *outbox.Queue
+	outboxErr                    error
+	traffic                      trafficWorker
+	client                       *resty.Client
+	APIHost                      string
+	NodeID                       int
+	Key                          string
+	resp                         atomic.Value
+	eTags                        map[string]string
+	LastReportOnline             map[int]int
+	access                       sync.Mutex
+	LocalRuleList                []api.DetectRule
 }
 
 func New(apiConfig *api.Config) *APIClient {
@@ -148,7 +149,8 @@ func (c *APIClient) ReportHeartbeat() error {
 		"version": "NahaN Core v1.5.0", "pendingReports": pending, "lastError": lastError,
 		"configSynced": c.configFetched.Load(), "servicesSynced": c.subscriptionsFetched.Load(),
 		"authorizationRevision": c.appliedAuthorization.Load(), "authorizationRuntimeVersion": 1,
-		"deviceRuntimeVersion": 1,
+		"authorizationValidUntil": c.appliedAuthorizationDeadline.Load() / int64(time.Second),
+		"deviceRuntimeVersion":    1,
 	}).Post(c.path("heartbeat"))
 	_, err = c.parseResponse(res, c.path("heartbeat"), err)
 	return err
@@ -365,6 +367,7 @@ func (c *APIClient) AuthorizationLease() time.Time {
 
 // Only the controller may acknowledge a snapshot after users and limiters were applied.
 func (c *APIClient) MarkSubscriptionsApplied() {
+	c.appliedAuthorizationDeadline.Store(c.authorizationDeadline.Load())
 	c.appliedAuthorization.Store(c.fetchedAuthorization.Load())
 	c.subscriptionsFetched.Store(true)
 }
