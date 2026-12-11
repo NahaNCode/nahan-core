@@ -19,6 +19,43 @@ import (
 	"time"
 )
 
+func TestBindingMovePreflightProbesOnlyNewTunnel(t *testing.T) {
+	oldJSON := `{"snapshot":{"revision":10,"bindings":[{"entryId":10,"inbound":"84","outbound":"legacy"},{"entryId":12,"inbound":"8443","outbound":"legacy"}]},"profiles":[{"id":"legacy","config":{"protocol":"shadowsocks"}}]}`
+	newJSON := `{"bindingMoveBase":10,"snapshot":{"revision":11,"bindings":[{"entryId":10,"inbound":"84","outbound":"legacy"},{"entryId":12,"inbound":"8443","outbound":"gre"}]},"profiles":[{"id":"legacy","config":{"protocol":"shadowsocks"}},{"id":"gre","tunnel":{},"secret":{}}]}`
+	decode := func(s string) manager.EgressPlan {
+		t.Helper()
+		var plan manager.EgressPlan
+		if err := json.Unmarshal([]byte(s), &plan); err != nil {
+			t.Fatal(err)
+		}
+		return plan
+	}
+	applied := decode(oldJSON)
+	live := &controlplane.EgressDocument{Revision: 10, PlanJSON: oldJSON}
+	candidate := &controlplane.EgressDocument{Revision: 11, PlanJSON: newJSON}
+	got, err := bindingMoveProbeProfiles(live, candidate, &applied, decode(newJSON))
+	if err != nil || len(got) != 1 || got[0].ID != "gre" {
+		t.Fatalf("expected new GRE only: %+v, %v", got, err)
+	}
+	for _, altered := range []string{
+		strings.Replace(newJSON, `"bindingMoveBase":10`, `"bindingMoveBase":9`, 1),
+		strings.Replace(newJSON, `"inbound":"84","outbound":"legacy"`, `"inbound":"84","outbound":"gre"`, 1),
+		strings.Replace(newJSON, `"protocol":"shadowsocks"`, `"protocol":"freedom"`, 1),
+		strings.Replace(newJSON, `"tunnel":{},`, "", 1),
+	} {
+		candidate.PlanJSON = altered
+		if _, err := bindingMoveProbeProfiles(live, candidate, &applied, decode(altered)); err == nil {
+			t.Fatal("unverified move was accepted")
+		}
+	}
+	ordinary := strings.Replace(newJSON, `"bindingMoveBase":10,`, "", 1)
+	candidate.PlanJSON = ordinary
+	got, err = bindingMoveProbeProfiles(nil, candidate, nil, decode(ordinary))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ordinary plans must probe all managed profiles: %+v, %v", got, err)
+	}
+}
+
 func TestEgressControlPreparePublishJournalRestartAndStalePlan(t *testing.T) {
 	const coreID = "11111111-1111-4111-8111-111111111111"
 	keyFile := filepath.Join(t.TempDir(), "core.key")

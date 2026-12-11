@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 )
 
@@ -121,7 +122,10 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 	if state.Prepared != nil {
 		var plan manager.EgressPlan
 		code := ""
+		profiles := []manager.EgressProfile(nil)
 		if json.Unmarshal([]byte(state.Prepared.PlanJSON), &plan) != nil || m.CheckEgress(plan) != nil {
+			code = "preflight_failed"
+		} else if profiles, err = bindingMoveProbeProfiles(state.Desired, state.Prepared, config.RestoredEgress, plan); err != nil {
 			code = "preflight_failed"
 		}
 		if code != "" {
@@ -129,7 +133,7 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 			return c.EgressReceipt(ctx, "prepared", *state.Prepared, code)
 		}
 		return c.PreparedReceipt(ctx, state.Prepared, func(ctx context.Context) error {
-			for _, profile := range plan.Profiles {
+			for _, profile := range profiles {
 				if profile.Principal != nil || profile.Secret != nil || profile.External != nil {
 					if err := m.ProbeEgressProfile(ctx, profile, c.ProbeViaSOCKS); err != nil {
 						return err
@@ -140,6 +144,90 @@ func syncEgressContext(ctx context.Context, c *controlplane.Client, m *manager.M
 		})
 	}
 	return c.PreparedReceipt(ctx, nil, nil)
+}
+
+// An isolated move may leave an already unhealthy profile in production.
+// Check that the candidate preserves it exactly before probing only the added profile.
+func bindingMoveProbeProfiles(live, candidate *controlplane.EgressDocument, applied *manager.EgressPlan, plan manager.EgressPlan) ([]manager.EgressProfile, error) {
+	type proof struct {
+		Base     int64            `json:"bindingMoveBase"`
+		Profiles []map[string]any `json:"profiles"`
+	}
+	var next, previous proof
+	invalid := errors.New("invalid isolated egress binding move")
+	if err := json.Unmarshal([]byte(candidate.PlanJSON), &next); err != nil {
+		return nil, invalid
+	}
+	if next.Base == 0 {
+		return plan.Profiles, nil
+	}
+	if live == nil || applied == nil || live.Revision != next.Base || applied.Snapshot.Revision != next.Base ||
+		len(applied.Snapshot.Bindings) != len(plan.Snapshot.Bindings) || len(plan.Profiles) != len(applied.Profiles)+1 {
+		return nil, invalid
+	}
+	if err := json.Unmarshal([]byte(live.PlanJSON), &previous); err != nil || len(next.Profiles) != len(previous.Profiles)+1 {
+		return nil, invalid
+	}
+	oldProfiles := make(map[string]map[string]any, len(previous.Profiles))
+	for _, profile := range previous.Profiles {
+		id, ok := profile["id"].(string)
+		if !ok || oldProfiles[id] != nil {
+			return nil, invalid
+		}
+		oldProfiles[id] = profile
+	}
+	added := ""
+	for _, profile := range next.Profiles {
+		id, ok := profile["id"].(string)
+		if !ok || id == "" {
+			return nil, invalid
+		}
+		if old, exists := oldProfiles[id]; exists {
+			if !reflect.DeepEqual(old, profile) {
+				return nil, invalid
+			}
+			delete(oldProfiles, id)
+		} else {
+			if added != "" {
+				return nil, invalid
+			}
+			added = id
+		}
+	}
+	if added == "" || len(oldProfiles) != 0 {
+		return nil, invalid
+	}
+	oldBindings := make(map[string]egress.Binding, len(applied.Snapshot.Bindings))
+	for _, binding := range applied.Snapshot.Bindings {
+		oldBindings[binding.Inbound] = binding
+	}
+	from := ""
+	for _, binding := range plan.Snapshot.Bindings {
+		old, exists := oldBindings[binding.Inbound]
+		if !exists || old.EntryID != binding.EntryID {
+			return nil, invalid
+		}
+		delete(oldBindings, binding.Inbound)
+		if old.Outbound != binding.Outbound {
+			if from != "" || binding.Outbound != added {
+				return nil, invalid
+			}
+			from = old.Outbound
+		}
+	}
+	if from == "" || len(oldBindings) != 0 {
+		return nil, invalid
+	}
+	retained := false
+	for _, binding := range plan.Snapshot.Bindings {
+		retained = retained || binding.Outbound == from
+	}
+	for _, profile := range plan.Profiles {
+		if retained && profile.ID == added && profile.Tunnel != nil && (profile.Secret != nil || profile.Principal != nil) {
+			return []manager.EgressProfile{profile}, nil
+		}
+	}
+	return nil, invalid
 }
 
 func egressDeliveryFailureCode(err error) string {
