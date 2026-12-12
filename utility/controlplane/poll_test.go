@@ -6,8 +6,40 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestAdaptivePollCapsDelayAndRecovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls []time.Time
+		PollAdaptive(ctx, 8*time.Second, 40*time.Second, time.Second, func(context.Context) (time.Duration, error) {
+			calls = append(calls, time.Now())
+			switch len(calls) {
+			case 1:
+				return 20 * time.Second, nil
+			case 2:
+				return 0, context.DeadlineExceeded
+			case 3:
+				return 8 * time.Second, nil
+			default:
+				cancel()
+				return 0, nil
+			}
+		}, func(error) { t.Fatal("transient failure treated as revocation") })
+		if len(calls) != 4 {
+			t.Fatalf("got %d calls", len(calls))
+		}
+		for i, base := range []time.Duration{20 * time.Second, 40 * time.Second, 8 * time.Second} {
+			got := calls[i+1].Sub(calls[i])
+			if got < base || got > base+base/5 {
+				t.Errorf("interval %d: %s outside jitter bounds for %s", i, got, base)
+			}
+		}
+	})
+}
 
 func TestIndependentPollersTimeoutRecoverAndStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
