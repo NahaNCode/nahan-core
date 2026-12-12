@@ -25,25 +25,31 @@ import (
 func TestManagedHeartbeatAndManifestSurviveBlockedJobs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var manifestCalls atomic.Int32
-	beats := make(chan struct{}, 10)
+	var manifestCalls, heartbeatCalls atomic.Int32
+	beats := make(chan struct{})
+	manifests := make(chan struct{})
+	egress := make(chan struct{})
 	blocked := make(chan struct{})
-	var once sync.Once
+	var once, egressOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/manifest"):
-			manifestCalls.Add(1)
+			if manifestCalls.Add(1) == 2 {
+				close(manifests)
+			}
 			w.Write([]byte(`{"revision":1,"nodes":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
-			select {
-			case beats <- struct{}{}:
-			default:
+			if heartbeatCalls.Add(1) == 2 {
+				close(beats)
 			}
 			w.Write([]byte(`{}`))
 		case strings.HasSuffix(r.URL.Path, "/jobs"):
 			once.Do(func() { close(blocked) })
 			<-r.Context().Done()
+		case strings.HasSuffix(r.URL.Path, "/egress"):
+			egressOnce.Do(func() { close(egress) })
+			w.WriteHeader(503)
 		default:
 			w.WriteHeader(503)
 		}
@@ -80,22 +86,21 @@ func TestManagedHeartbeatAndManifestSurviveBlockedJobs(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("jobs did not start")
 	}
-	// Discard the first heartbeat, which may precede the blocked job.
+	deadline := time.After(15 * time.Second)
 	select {
 	case <-beats:
-	default:
-	}
-	select {
-	case <-beats:
-	case <-time.After(15 * time.Second):
+	case <-deadline:
 		t.Fatal("job timeout starved heartbeat")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for manifestCalls.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-manifests:
+	case <-deadline:
+		t.Fatal("job timeout starved manifest polling")
 	}
-	if manifestCalls.Load() < 2 {
-		t.Error("job timeout starved manifest polling")
+	select {
+	case <-egress:
+	case <-deadline:
+		t.Fatal("job request blocked egress synchronization")
 	}
 	transfer()
 }
