@@ -53,7 +53,14 @@ func TestRoutingPolicyJobsAndHeartbeat(t *testing.T) {
 				}
 				return report, nil
 			}}
-			if err := client.ProcessJobs(context.Background()); err != nil {
+			jobs, err := client.FetchJobs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(jobs) != 2 || refreshed != 0 || applied != 0 || completions != 0 {
+				t.Fatal("fetch unexpectedly ran an engine callback or acknowledged a job")
+			}
+			if err := client.ApplyJobs(context.Background(), jobs); err != nil {
 				t.Fatal(err)
 			}
 			if err := client.Heartbeat(context.Background(), "test", &Manifest{Revision: 1}, ""); err != nil {

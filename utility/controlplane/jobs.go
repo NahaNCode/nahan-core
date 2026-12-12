@@ -14,17 +14,31 @@ import (
 func (c *Client) SecretDirectory() string {
 	return filepath.Join(filepath.Dir(c.Config.KeyFile), "entry-secrets")
 }
+
+type Job struct {
+	ID      string          `json:"id"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+func (c *Client) FetchJobs(ctx context.Context) ([]Job, error) {
+	var jobs []Job
+	err := c.request(ctx, "GET", "jobs", nil, &jobs)
+	return jobs, err
+}
+
 func (c *Client) ProcessJobs(ctx context.Context) error {
+	jobs, err := c.FetchJobs(ctx)
+	if err != nil {
+		return err
+	}
+	return c.ApplyJobs(ctx, jobs)
+}
+
+// ApplyJobs runs on the engine owner, never on the polling worker.
+func (c *Client) ApplyJobs(ctx context.Context, jobs []Job) error {
 	if c.RoutingPolicyRefresh != nil {
 		c.RoutingPolicyRefresh()
-	}
-	var jobs []struct {
-		ID      string          `json:"id"`
-		Kind    string          `json:"kind"`
-		Payload json.RawMessage `json:"payload"`
-	}
-	if err := c.request(ctx, "GET", "jobs", nil, &jobs); err != nil {
-		return err
 	}
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {

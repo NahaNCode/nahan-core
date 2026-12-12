@@ -28,7 +28,41 @@ func serveManagedControl(parent context.Context, panel *controlplane.Client, act
 	}
 	publish()
 	latest := make(chan *controlplane.Manifest, 1)
-	workers.Add(2)
+	type pendingJobs struct {
+		ctx    context.Context
+		jobs   []controlplane.Job
+		result chan error
+	}
+	jobsReady := make(chan pendingJobs)
+	workers.Add(3)
+	go func() {
+		defer workers.Done()
+		const interval, idleLimit = 8 * time.Second, 20 * time.Second
+		delay := interval
+		controlplane.PollAdaptive(ctx, interval, 40*time.Second, 27*time.Second, func(attempt context.Context) (time.Duration, error) {
+			jobs, err := panel.FetchJobs(attempt)
+			if err != nil {
+				return interval, err
+			}
+			if len(jobs) == 0 {
+				delay = min(delay+4*time.Second, idleLimit)
+				return delay, nil
+			}
+			delay = interval
+			batch := pendingJobs{attempt, jobs, make(chan error, 1)}
+			select {
+			case jobsReady <- batch:
+			case <-attempt.Done():
+				return interval, attempt.Err()
+			}
+			select {
+			case err := <-batch.result:
+				return interval, err
+			case <-attempt.Done():
+				return interval, attempt.Err()
+			}
+		}, stop)
+	}()
 	go func() {
 		defer workers.Done()
 		controlplane.Poll(ctx, 10*time.Second, 27*time.Second, func(attempt context.Context) error {
@@ -54,7 +88,7 @@ func serveManagedControl(parent context.Context, panel *controlplane.Client, act
 		}, stop)
 	}()
 
-	ticker := time.NewTicker(2500 * time.Millisecond)
+	ticker := time.NewTicker(10 * time.Second / 3)
 	defer ticker.Stop()
 	var rejectedRevision int64
 	lane := 0
@@ -65,6 +99,9 @@ func serveManagedControl(parent context.Context, panel *controlplane.Client, act
 				return nil
 			}
 			return context.Cause(ctx)
+		case batch := <-jobsReady:
+			batch.result <- panel.ApplyJobs(batch.ctx, batch.jobs)
+			publish()
 		case next := <-latest:
 			if next.Revision < manifest.Revision || next.Revision == manifest.Revision || next.Revision == rejectedRevision {
 				continue
@@ -116,16 +153,14 @@ func serveManagedControl(parent context.Context, panel *controlplane.Client, act
 			var err error
 			switch lane {
 			case 0:
-				err = panel.ProcessJobs(attempt)
-			case 1:
 				err = syncEgressContext(attempt, panel, *active, config)
-			case 2:
+			case 1:
 				err = syncExitRoutingContext(attempt, panel, *active, config)
-			case 3:
+			case 2:
 				err = syncPolicyContext(attempt, panel, *active, config)
 			}
 			cancel()
-			lane = (lane + 1) % 4
+			lane = (lane + 1) % 3
 			if errors.Is(err, controlplane.ErrUnauthorized) {
 				stop(err)
 			}
